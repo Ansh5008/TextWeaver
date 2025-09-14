@@ -9,6 +9,11 @@ import { z } from "zod";
 
 import { sharedPostgresStorage } from "./storage";
 import { inngest, inngestServe } from "./inngest";
+import { truthWeaverAgent } from "./agents/truthWeaverAgent";
+import { truthWeaverWorkflow } from "./workflows/truthWeaverWorkflow";
+import { transcriptAnalysisTool } from "./tools/transcriptAnalysisTool";
+import { getClient, registerSlackTrigger } from "../triggers/slackTriggers";
+import { format } from "node:util";
 
 class ProductionPinoLogger extends MastraLogger {
   protected logger: pino.Logger;
@@ -53,13 +58,13 @@ class ProductionPinoLogger extends MastraLogger {
 
 export const mastra = new Mastra({
   storage: sharedPostgresStorage,
-  agents: {},
-  workflows: {},
+  agents: { truthWeaverAgent },
+  workflows: { truthWeaverWorkflow },
   mcpServers: {
     allTools: new MCPServer({
       name: "allTools",
       version: "1.0.0",
-      tools: {},
+      tools: { "analyze-testimony-transcripts": transcriptAnalysisTool },
     }),
   },
   bundler: {
@@ -122,6 +127,48 @@ export const mastra = new Mastra({
         // 3. Establishing a publish-subscribe system for real-time monitoring
         //    through the workflow:${workflowId}:${runId} channel
       },
+      ...registerSlackTrigger({
+        triggerType: "slack/message.channels",
+        handler: async (mastra, triggerInfo) => {
+          const logger = mastra.getLogger();
+          const { slack, auth } = await getClient();
+          logger?.info("📝 [Slack Trigger] payload:", { triggerInfo });
+
+          // By default, the Slackbot should only respond to direct messages or mentions to itself
+          const isDirectMessage = triggerInfo.payload?.event?.channel_type === "im";
+          const isMention = triggerInfo.payload?.event?.text?.includes(`<@${auth.user_id}>`);
+          const shouldRespond = isDirectMessage || isMention;
+          const channel = triggerInfo.payload?.event?.channel;
+          const timestamp = triggerInfo.payload?.event?.ts;
+
+          if (!shouldRespond) {
+            return null;
+          }
+
+          if (channel && timestamp) {
+            // React to all messages that are going to be replied to.
+            try {
+              await slack.reactions.add({
+                channel,
+                timestamp,
+                name: "hourglass_flowing_sand",
+              });
+            } catch (error) {
+              logger?.error("📝 [Slack Trigger] Error adding reaction", {
+                error: format(error),
+              });
+            }
+          }
+
+          const run = await mastra.getWorkflow("truthWeaverWorkflow").createRunAsync();
+          return await run.start({
+            inputData: {
+              message: JSON.stringify(triggerInfo.payload),
+              threadId: `slack/${triggerInfo.payload.event.thread_ts || triggerInfo.payload.event.ts}`,
+            }
+          });
+        },
+      }),
     ],
   },
   logger:
